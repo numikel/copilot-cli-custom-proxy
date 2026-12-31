@@ -301,4 +301,65 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sanitize_config_enforces_security_invariants() {
+        // 1. Shell metacharacters in listen_addr → loopback default.
+        let bad_addr = sanitize_config(RuntimeConfig {
+            listen_addr: "127.0.0.1;calc:8080".to_string(),
+            ..RuntimeConfig::default()
+        });
+        assert_eq!(bad_addr.listen_addr, proxy_core::DEFAULT_LISTEN_ADDR);
+
+        // 2. Non-loopback listen_addr without expose_to_network → loopback default.
+        let unexposed_lan = sanitize_config(RuntimeConfig {
+            listen_addr: "0.0.0.0:8080".to_string(),
+            expose_to_network: false,
+            ..RuntimeConfig::default()
+        });
+        assert_eq!(unexposed_lan.listen_addr, proxy_core::DEFAULT_LISTEN_ADDR);
+
+        // 3. Exposed without token → token minted and non-loopback address kept.
+        let exposed = sanitize_config(RuntimeConfig {
+            listen_addr: "0.0.0.0:8080".to_string(),
+            expose_to_network: true,
+            proxy_token: None,
+            ..RuntimeConfig::default()
+        });
+        assert_eq!(exposed.listen_addr, "0.0.0.0:8080");
+        assert!(exposed
+            .proxy_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty()));
+
+        // 4. Invalid endpoint_url (userinfo or bare /v1) → cleared.
+        let bad_url = sanitize_config(RuntimeConfig {
+            endpoint_url: "https://user:pass@evil.example/v1/responses".to_string(),
+            ..RuntimeConfig::default()
+        });
+        assert!(bad_url.endpoint_url.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_config_toml_into_config_json() {
+        let dir = temp_dir("legacy_toml_migration");
+        std::fs::write(
+            dir.join("config.toml"),
+            "listen_addr = \"127.0.0.1:9090\"\n\
+             corporate_base_url = \"https://corp.example/v1\"\n\
+             upstream_apis = [\"responses\"]\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_config_in(std::slice::from_ref(&dir));
+        assert_eq!(resolved.config.listen_addr, "127.0.0.1:9090");
+        assert_eq!(
+            resolved.config.endpoint_url,
+            "https://corp.example/v1/responses"
+        );
+        assert!(!resolved.needs_setup);
+        assert!(dir.join("config.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
