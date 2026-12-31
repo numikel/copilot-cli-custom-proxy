@@ -19,15 +19,17 @@ async fn spawn(router: Router) -> String {
     format!("http://{addr}")
 }
 
-/// Upstream stub: echoes back what it saw (model, headers).
-async fn echo(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+/// Upstream stub: echoes back what it saw (model, headers, query).
+async fn echo(headers: HeaderMap, uri: axum::http::Uri, body: Bytes) -> Json<serde_json::Value> {
     let parsed: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     Json(json!({
         "model": parsed.get("model"),
         "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
+        "x_api_key": headers.get("x-api-key").and_then(|v| v.to_str().ok()),
         "x_test": headers.get("x-test").and_then(|v| v.to_str().ok()),
         "host": headers.get("host").and_then(|v| v.to_str().ok()),
+        "query": uri.query(),
     }))
 }
 
@@ -419,6 +421,10 @@ async fn messages_maps_proxy_cc_label_and_strips_v1() {
     assert_eq!(v["model"], "vendor/opus-x");
     // Upstream auth is the injected key, not the client's x-api-key.
     assert_eq!(v["authorization"], "Bearer k");
+    assert!(
+        v["x_api_key"].is_null(),
+        "client x-api-key must be stripped before forwarding"
+    );
     assert_eq!(v["host"], upstream.trim_start_matches("http://"));
 }
 
@@ -449,4 +455,206 @@ async fn messages_unconfigured_slot_returns_502() {
         .as_str()
         .unwrap()
         .contains("Opus slot not configured"));
+}
+
+#[tokio::test]
+async fn forwards_query_string_and_upstream_status_and_records_log() {
+    async fn custom_status(uri: axum::http::Uri) -> Response {
+        Response::builder()
+            .status(429)
+            .header("x-upstream-id", "req-42")
+            .header("connection", "keep-alive")
+            .body(Body::from(uri.query().unwrap_or("").to_string()))
+            .unwrap()
+    }
+
+    let upstream = spawn(Router::new().route("/chat/completions", post(custom_status))).await;
+    let state = Arc::new(AppState::new(config_for(&upstream)));
+    state.set_models(vec![classify_model("model-a")]);
+    state.set_api_key("k");
+
+    let proxy = spawn(build_router(state.clone())).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{proxy}/chat/completions?api-version=2026-01"))
+        .json(&json!({ "model": "orig", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers().get("x-upstream-id").unwrap(), "req-42");
+    assert_eq!(resp.text().await.unwrap(), "api-version=2026-01");
+
+    let log = state.request_log();
+    assert_eq!(log.count, 1);
+    assert_eq!(log.last_model, "model-a");
+    assert_eq!(log.last_path, "/chat/completions?api-version=2026-01");
+    assert_eq!(
+        log.last_target,
+        format!("{upstream}/chat/completions?api-version=2026-01")
+    );
+    assert_eq!(log.last_status, Some(429));
+}
+
+#[tokio::test]
+async fn fetch_models_extracts_token_limits_and_handles_errors() {
+    async fn models_ok() -> Json<serde_json::Value> {
+        Json(json!({
+            "object": "list",
+            "data": [{
+                "id": "gpt-4o",
+                "context_length": 128000,
+                "top_provider": { "max_completion_tokens": 16384 }
+            }]
+        }))
+    }
+    async fn models_unauth() -> axum::http::StatusCode {
+        axum::http::StatusCode::UNAUTHORIZED
+    }
+    async fn models_bad_json() -> &'static str {
+        "{not-json"
+    }
+    async fn models_empty() -> Json<serde_json::Value> {
+        Json(json!({ "object": "list", "data": [] }))
+    }
+
+    let ok_up = spawn(Router::new().route("/models", get(models_ok))).await;
+    let state = AppState::new(fetch_config_for(&ok_up));
+    state.set_api_key("k");
+    let fetched = proxy_core::fetch_models(&state).await.unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].max_prompt_tokens, Some(128_000));
+    assert_eq!(fetched[0].max_output_tokens, Some(16_384));
+
+    let unauth_up = spawn(Router::new().route("/models", get(models_unauth))).await;
+    let err = proxy_core::fetch_models_from(
+        &state.http,
+        &format!("{unauth_up}/chat/completions"),
+        &state.api_key().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("401"), "expected status in error: {err}");
+
+    let bad_up = spawn(Router::new().route("/models", get(models_bad_json))).await;
+    let err = proxy_core::fetch_models_from(
+        &state.http,
+        &format!("{bad_up}/chat/completions"),
+        &state.api_key().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("invalid JSON"), "expected JSON error: {err}");
+
+    let empty_up = spawn(Router::new().route("/models", get(models_empty))).await;
+    let err = proxy_core::fetch_models_from(
+        &state.http,
+        &format!("{empty_up}/chat/completions"),
+        &state.api_key().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("no models"), "expected empty error: {err}");
+}
+
+#[tokio::test]
+async fn upstream_unreachable_returns_502() {
+    // Bind and immediately drop a listener to guarantee an unused local port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let state = Arc::new(AppState::new(config_for(&format!("http://{dead_addr}"))));
+    state.set_models(vec![classify_model("model-a")]);
+    state.set_api_key("k");
+    let proxy = spawn(build_router(state)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .json(&json!({ "model": "x", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 502);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "proxy_error");
+}
+
+#[tokio::test]
+async fn deeply_nested_json_body_does_not_crash_proxy() {
+    // Regression guard (RUSTSEC-2026-0650): untrusted deeply nested JSON must
+    // not overflow the stack when `inject_model` parses `serde_json::Value`;
+    // hitting serde_json's recursion limit degrades to pass-through cleanly.
+    async fn echo_len(body: Bytes) -> String {
+        body.len().to_string()
+    }
+    let upstream = spawn(Router::new().route("/chat/completions", post(echo_len))).await;
+    let state = Arc::new(AppState::new(config_for(&upstream)));
+    state.set_models(vec![classify_model("model-a")]);
+    state.set_api_key("k");
+    let proxy = spawn(build_router(state)).await;
+
+    let depth = 512;
+    let mut nested = String::with_capacity(depth * 2);
+    for _ in 0..depth {
+        nested.push('[');
+    }
+    for _ in 0..depth {
+        nested.push(']');
+    }
+
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy}/chat/completions"))
+        .header("content-type", "application/json")
+        .body(nested.clone())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), nested.len().to_string());
+}
+
+#[test]
+fn raw_value_nesting_bypass_does_not_circumvent_recursion_limit() {
+    // Regression test for RUSTSEC-2026-0650: `proxy.rs::inject_model` parses
+    // untrusted bodies into `serde_json::Value`. Before serde_json 1.0.157,
+    // wrapping 120-deep arrays inside `$serde_json::private::RawValue` bypassed
+    // the 128 recursion limit (producing 240-deep nested arrays that stack-overflow
+    // at higher layer counts). Patched serde_json must never unwrap this into a
+    // >128-deep `Value::Array`.
+    let mut nested = "1".to_string();
+    for _ in 0..2 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&nested) {
+        assert!(
+            !val.is_array(),
+            "RUSTSEC-2026-0650: RawValue bypass circumvented serde_json recursion limit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_client_handles_https_without_crypto_provider_panic() {
+    // Characterization guard for reqwest/rustls upgrades: constructing AppState
+    // and initiating an HTTPS request must not panic due to a missing rustls
+    // CryptoProvider; hitting a closed local port returns a normal Err.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let state = AppState::new(RuntimeConfig::default());
+    let result = state
+        .http
+        .get(format!("https://{dead_addr}/models"))
+        .send()
+        .await;
+    assert!(result.is_err());
 }

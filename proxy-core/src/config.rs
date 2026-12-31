@@ -182,4 +182,25 @@ mod tests {
         assert_eq!(resp.endpoint_url, "https://e.example.com/v1/responses");
         assert_eq!(resp.active_api(), Some(ApiKind::Responses));
     }
+
+    #[test]
+    fn rejects_default_model_missing_from_models_list() {
+        let toml =
+            format!("{MINIMAL}\ndefault_model = \"ghost\"\nmodels = [\"gpt-4o\", \"claude-3\"]");
+        let err = Config::from_str(&toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn loads_valid_config_from_disk_and_reports_parse_error() {
+        let path = std::env::temp_dir().join("copilot_proxy_config_toml_load_test.toml");
+        std::fs::write(&path, MINIMAL).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.listen_addr, "127.0.0.1:8080");
+        assert_eq!(loaded.base_url_trimmed(), "https://e.example.com/v1");
+
+        std::fs::write(&path, "not = [valid toml").unwrap();
+        assert!(matches!(Config::load(&path), Err(ConfigError::Parse(_))));
+        let _ = std::fs::remove_file(&path);
+    }
 }

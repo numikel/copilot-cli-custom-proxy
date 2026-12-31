@@ -356,4 +356,14 @@ mod tests {
             "Active model: gpt-4"
         );
     }
+
+    #[test]
+    fn tray_icon_assets_decode_with_tauri_image() {
+        let active = super::Image::from_bytes(include_bytes!("../icons/tray-active.png"))
+            .expect("tray-active.png must decode");
+        let idle = super::Image::from_bytes(include_bytes!("../icons/tray-idle.png"))
+            .expect("tray-idle.png must decode");
+        assert!(active.width() > 0 && active.height() > 0);
+        assert!(idle.width() > 0 && idle.height() > 0);
+    }
 }
