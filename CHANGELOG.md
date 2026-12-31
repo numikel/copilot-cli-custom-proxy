@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] — 2026-12-31
+
+See [docs/changelogs/v0.4.2.md](docs/changelogs/v0.4.2.md) for details.
+
+### Security
+- **Resolved all 21 known RustSec vulnerabilities and 13 audit warnings** across
+  direct and transitive dependencies (`cookie`, `quick-xml`, `quinn-proto`,
+  `quinn-udp`, `rustls`, `rustls-webpki`, `serde_json`, `url`, `webpki-roots`,
+  `tokio`, `anyhow`, `tao`, `pin-project-lite`).
+
+### Changed
+- **Dependencies** upgraded to latest compatible releases (`reqwest` 0.13.6 with
+  `rustls`, `tauri` 2.13.1, `tauri-build` 2.8.1, `tokio` 1.55.1, `serde` 1.0.230,
+  `serde_json` 1.0.158, `toml` 1.2.3, `uuid` 1.30.1, `futures-util` 0.3.34,
+  `tracing` 0.1.45, `tracing-subscriber` 0.3.24, `windows` 0.101.0); removed
+  unused `tower` workspace dependency and redundant `homepage` manifest fields.
+- **GitHub Actions** bumped `actions/cache` (v4 → v6) and
+  `actions/download-artifact` (v4 → v8) in CI and release workflows.
+- **Tests** expanded with characterization and security regression coverage
+  (including `RUSTSEC-2026-0650` recursion-limit bypass, `x-api-key` stripping,
+  query/status/request-log forwarding, `fetch_models` error/token-limit paths,
+  HTTPS client initialization, startup config sanitization, and tray icon
+  decoding).
+
 ## [0.4.1] — 2026-06-29
 
 See [docs/changelogs/v0.4.1.md](docs/changelogs/v0.4.1.md) for details.
