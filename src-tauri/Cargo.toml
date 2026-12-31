@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Windows tray app that live-swaps the LLM model for GitHub Copilot CLI and Codex CLI via a local OpenAI-compatible proxy."
 publish = false
 
@@ -22,4 +21,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
